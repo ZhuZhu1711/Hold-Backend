@@ -19,7 +19,7 @@ from app.utils.database_util import (
 from app.utils.pre_handler_lookup import lookup_lot_oa, lookup_pre_handler
 
 DEFAULTS = {
-    'sub_customer': 'GC',
+    'sub_customer': 'GALAXYCORE',
     'package_type': 'CIS',
     'factory': 'GC_FT',
     'area': 'FT',
