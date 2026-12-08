@@ -1,14 +1,16 @@
 """预处置人：lot → OA 单号 → 工号 → 姓名。HTTP 全部 mock。"""
 from __future__ import annotations
 
+import io
 import json
 import os
 import unittest
 from unittest.mock import patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 from app.utils.pre_handler_lookup import (
     LotOrder,
+    OaCircuitOpen,
     extract_document_number,
     extract_ncmr_owner,
     extract_user_name,
@@ -18,6 +20,7 @@ from app.utils.pre_handler_lookup import (
     lookup_lot_order,
     lookup_ncmr_owner,
     lookup_pre_handler,
+    reset_oa_circuit,
     work_code_for_query,
 )
 
@@ -345,3 +348,122 @@ class LookupNcmrOwnerTest(unittest.TestCase):
 
         with patch('app.utils.pre_handler_lookup.urllib.request.urlopen', fake_urlopen):
             self.assertEqual(lookup_ncmr_owner('  '), '')
+
+
+def _http_503():
+    return HTTPError(
+        'http://127.0.0.1:6969/api/v1/jdy/query',
+        503,
+        'Service Unavailable',
+        hdrs=None,
+        fp=io.BytesIO(b'circuit open'),
+    )
+
+
+class CircuitBreakerTest(unittest.TestCase):
+    def setUp(self):
+        reset_oa_circuit()
+        self.clock = 0.0
+        self.sleeps = []
+
+    def tearDown(self):
+        reset_oa_circuit()
+
+    def _time(self):
+        def monotonic():
+            return self.clock
+
+        def sleep(seconds):
+            self.sleeps.append(seconds)
+            self.clock += seconds
+
+        return (
+            patch('app.utils.pre_handler_lookup.time.monotonic', monotonic),
+            patch('app.utils.pre_handler_lookup.time.sleep', sleep),
+        )
+
+    def test_503_waits_one_minute_then_retries(self):
+        jdy_calls = []
+
+        def fake_urlopen(request, timeout=None):
+            path = request.full_url.split('6969', 1)[-1]
+            if path == '/api/v1/query':
+                return _Body(LOT_ORDER)
+            if path == '/api/v1/jdy/query':
+                jdy_calls.append(path)
+                if len(jdy_calls) == 1:
+                    raise _http_503()
+                return _Body(ENGINEERING)
+            return _Body(USER_NAME)
+
+        mono, sleep = self._time()
+        with mono, sleep, patch(
+            'app.utils.pre_handler_lookup.urllib.request.urlopen', fake_urlopen,
+        ):
+            text = lookup_pre_handler('C147238-01', {})
+        self.assertEqual(text, '周星辰（A0004655）')
+        self.assertEqual(jdy_calls, ['/api/v1/jdy/query', '/api/v1/jdy/query'])
+        self.assertEqual(self.sleeps, [60])
+
+    def test_503_after_retry_is_not_a_blank_handler(self):
+        def fake_urlopen(request, timeout=None):
+            path = request.full_url.split('6969', 1)[-1]
+            if path == '/api/v1/query':
+                return _Body(LOT_ORDER)
+            raise _http_503()
+
+        cache = {}
+        mono, sleep = self._time()
+        with mono, sleep, patch(
+            'app.utils.pre_handler_lookup.urllib.request.urlopen', fake_urlopen,
+        ):
+            with self.assertRaises(OaCircuitOpen):
+                lookup_pre_handler('C147238-01', cache)
+            with self.assertRaises(OaCircuitOpen):
+                lookup_pre_handler('C147238-01', cache)
+        self.assertEqual(self.sleeps, [60])
+
+    def test_later_503_does_not_wait_again(self):
+        calls = []
+
+        def fake_urlopen(request, timeout=None):
+            path = request.full_url.split('6969', 1)[-1]
+            calls.append(path)
+            if path == '/api/v1/query':
+                return _Body(LOT_ORDER)
+            raise _http_503()
+
+        mono, sleep = self._time()
+        with mono, sleep, patch(
+            'app.utils.pre_handler_lookup.urllib.request.urlopen', fake_urlopen,
+        ):
+            with self.assertRaises(OaCircuitOpen):
+                lookup_pre_handler('C147238-01', {})
+            with self.assertRaises(OaCircuitOpen):
+                lookup_pre_handler('C147239-01', {})
+        self.assertEqual(self.sleeps, [60])
+        self.assertEqual(calls.count('/api/v1/jdy/query'), 3)
+
+    def test_open_circuit_delays_the_next_request(self):
+        events = []
+
+        def fake_urlopen(request, timeout=None):
+            events.append('open')
+            return _Body(LOT_ORDER)
+
+        def monotonic():
+            return self.clock
+
+        def sleep(seconds):
+            events.append('sleep')
+            self.sleeps.append(seconds)
+            self.clock += seconds
+
+        with patch('app.utils.pre_handler_lookup.time.monotonic', monotonic), patch(
+            'app.utils.pre_handler_lookup.time.sleep', sleep,
+        ), patch('app.utils.pre_handler_lookup.urllib.request.urlopen', fake_urlopen):
+            import app.utils.pre_handler_lookup as lookup
+            lookup._circuit_until = 60
+            lookup_lot_order('3AL585')
+        self.assertEqual(events, ['sleep', 'open'])
+        self.assertEqual(self.sleeps, [60])

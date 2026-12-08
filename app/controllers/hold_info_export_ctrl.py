@@ -12,6 +12,7 @@
      没有记录或 OWNER 为 null 时留空
   7. OA、WO 优先用 FT_HOLD_RECORD 已有值。没有工单号时才按 lot 请求
      get_lot_order（默认 http://127.0.0.1:6969）。OA 允许为空。查询失败的行不能上报。
+     6969 返回 HTTP 503 是熔断：全部请求等待 1 分钟后重试一次，仍失败的行不能上报。
 """
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -43,6 +44,7 @@ from app.utils.ncmr_import import (
     reset_ncmr_token_cache,
 )
 from app.utils.pre_handler_lookup import (
+    OaCircuitOpen,
     lookup_lot_oa,
     lookup_lot_order,
     lookup_ncmr_owner,
@@ -59,6 +61,10 @@ _ROUTE_CHOICES = ('', 'ENG', 'MP')
 RECORDS_MAX_ROWS = 20000
 # 合批 / HoldWafer / 测试程序一次提交的 id 上限，避免单次打出过多 LIKE。
 LOOKUP_MAX_IDS = 2000
+# wafer list 手动上报。True 时已关闭（99）、已上报（9）的记录可以再次上报。
+WAFER_LIST_ALLOW_CLOSED_REPORTED = False
+# 联调开关。False 时不请求 NCMR、不写已上报流转；校验通过仍按上报成功返回。
+WAFER_LIST_POST_NCMR = True
 
 EXCEL_HEADERS = [
     'SubCustomer', 'Product', 'Device', 'PackageType', 'Factory', 'Area',
@@ -398,7 +404,11 @@ def _process_hold(cursor, hold, caches, extras, hold_time=None):
     oa_number, wo, order_error = _resolve_lot_order(
         lot_id, stored_oa, stored_wo, caches,
     )
-    pre_handler = _pre_handler_for(cursor, route, lot_id, product_id, caches)
+    try:
+        pre_handler = _pre_handler_for(cursor, route, lot_id, product_id, caches)
+    except OaCircuitOpen as exc:
+        pre_handler = ''
+        order_error = order_error or str(exc)
     lot_str = '/'.join(source_lots)
     lot_key = normalize_lot_id(lot_id)
     if not lot_key and source_lots:
@@ -1554,7 +1564,11 @@ def query_hold_info_records(
 
     ok, msg, data = _run_query(work)
     if ok and isinstance(data, dict) and route_id != 'ENG':
-        data['pie'] = lookup_ncmr_owner(product_id)
+        try:
+            data['pie'] = lookup_ncmr_owner(product_id)
+        except OaCircuitOpen as exc:
+            logger.warning('MP 预处置人查询熔断 product=%s: %s', product_id, exc)
+            data['pie'] = ''
     return ok, msg, data
 
 
@@ -1594,8 +1608,11 @@ def query_pre_handlers(
         return oa_number, name
 
     workers = min(8, len(lot_ids))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        values = list(pool.map(_one, lot_ids))
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            values = list(pool.map(_one, lot_ids))
+    except OaCircuitOpen as exc:
+        return False, str(exc), None
     return True, '查询成功', {
         'product_id': product_id,
         'pre_handlers': {lot_id: name for lot_id, (_oa, name) in zip(lot_ids, values)},
@@ -1722,3 +1739,581 @@ def query_test_programs(product_id, items, owner_eng_id=None):
         }
 
     return _run_query(work)
+
+def _oa_reportable_hold(hold):
+    """ENG 路线、站点名包含 PQC、Hold 原因包含 FUTURE。大小写不敏感。"""
+    reason = str(hold[4] or '') if len(hold) > 4 else ''
+    route_id = str(hold[7] or '') if len(hold) > 7 else ''
+    station = str(hold[9] or '') if len(hold) > 9 else ''
+    return (
+        'ENG' in route_id.upper()
+        and 'PQC' in station.upper()
+        and 'FUTURE' in reason.upper()
+    )
+
+
+def _hold_oa_exists(cursor, oa_id):
+    """表里是否已经记过这个 OA。早期记录没有单号，查不到就不上报。"""
+    record_table = _record_table()
+    cursor.execute(
+        f"""
+        SELECT 1
+        FROM {record_table} r
+        WHERE TRIM(r.OA) = :oa_id
+          AND ROWNUM = 1
+        """,
+        {'oa_id': oa_id},
+    )
+    return cursor.fetchone() is not None
+
+
+def _query_holds_by_oa(cursor, oa_id):
+    """同一 OA 下尚未关闭、尚未上报，且属于 ENG 预 Hold PQC 的记录。"""
+    record_table = _record_table()
+    cursor.execute(
+        f"""
+        SELECT
+            r.WAFER_ID,
+            r.PRODUCT_ID,
+            r.EQUIP_ID,
+            TO_CHAR(r.HOLD_DTTM, 'YYYY-MM-DD HH24:MI:SS') AS HOLD_DATETIME,
+            r.HOLD_REASON AS REASON,
+            CASE
+                WHEN UPPER(NVL(r.ROUTE_ID, '')) LIKE '%ENG%' THEN 'ENGINEERING'
+                WHEN UPPER(NVL(r.ROUTE_ID, '')) LIKE '%MP%' THEN 'PRODUCTION'
+            END AS ROUTE_TYPE,
+            r.LOT_ID,
+            r.ROUTE_ID,
+            r.ID,
+            r.STATION,
+            NULL AS NCMR_REPORTED_AT,
+            r.OA,
+            r.WO
+        FROM {record_table} r
+        WHERE TRIM(r.OA) = :oa_id
+          AND NVL(r.STATUS, 0) NOT IN (:reported, :closed)
+          AND UPPER(NVL(r.ROUTE_ID, '')) LIKE '%ENG%'
+          AND UPPER(NVL(r.STATION, '')) LIKE '%PQC%'
+          AND UPPER(NVL(r.HOLD_REASON, '')) LIKE '%FUTURE%'
+        ORDER BY r.WAFER_ID, r.HOLD_DTTM, r.ID
+        """,
+        {
+            'oa_id': oa_id,
+            'reported': DISPOSE_NCMR_REPORTED,
+            'closed': DISPOSE_CLOSE,
+        },
+    )
+    return cursor.fetchall()
+
+
+def _wafer_list_reportable_hold(hold):
+    """wafer list：只要求 ENG 路线，不卡 PQC 站点和 FUTURE 原因。"""
+    route_id = str(hold[7] or '') if len(hold) > 7 else ''
+    return 'ENG' in route_id.upper()
+
+
+def _assemble_report_holds(
+    cursor, holds, extras, log_prefix,
+    reportable=None, reject_msg=None,
+):
+    """组装可上报行。缺工单、缺 lot 或 OA/WO 查询失败的行跳过。
+
+    reportable 默认按 ENG 预 Hold PQC（站点含 PQC、原因含 FUTURE）过滤；
+    wafer list 传入 ENG 路线校验，不再卡 PQC / FUTURE。
+    """
+    if reportable is None:
+        reportable = _oa_reportable_hold
+    if reject_msg is None:
+        reject_msg = '不是 ENG 预 Hold PQC，不能上报'
+    prepared = _prepare_export_holds(holds)
+    if len(prepared) > EXPORT_MAX_ROWS:
+        return False, f'一次最多 {EXPORT_MAX_ROWS} 条', None, None, None
+    caches = {'merge': {}, 'hold_wafers': {}, 'test_program': {}}
+    pairs = []
+    skipped = []
+    products = set()
+    for hold, hold_time in prepared:
+        if not reportable(hold):
+            skipped.append({
+                'record_id': hold[8] if len(hold) > 8 else None,
+                'wafer_id': str(hold[0] or '').strip(),
+                'lot': str(hold[6] or '').strip() if len(hold) > 6 else '',
+                'msg': reject_msg,
+            })
+            logger.warning(
+                '%s 跳过 id=%s wafer=%s：%s',
+                log_prefix,
+                hold[8] if len(hold) > 8 else None,
+                hold[0],
+                reject_msg,
+            )
+            continue
+        excel, preview = _process_hold(
+            cursor, hold, caches, extras, hold_time=hold_time,
+        )
+        product_id = str(preview.get('PRODUCT_ID') or '').strip()
+        if product_id:
+            products.add(product_id)
+        rid = preview.get('RECORD_ID')
+        wo = str(preview.get('WO') or '').strip()
+        if preview.get('ORDER_ERROR') or not wo or not preview.get('LOT_KEY'):
+            reason = preview.get('ORDER_ERROR') or '缺少工单号或 lot'
+            skipped.append({
+                'record_id': rid,
+                'wafer_id': preview.get('WAFER_ID'),
+                'lot': preview.get('LOT_KEY') or '',
+                'msg': reason,
+            })
+            logger.warning(
+                '%s 跳过 id=%s wafer=%s：%s',
+                log_prefix, rid, preview.get('WAFER_ID'), reason,
+            )
+            continue
+        pairs.append((excel, rid))
+    return True, 'ok', pairs, skipped, products
+
+
+def _assemble_holds_by_oa(cursor, oa_id, extras):
+    """组装可上报行。非 ENG 预 Hold PQC、缺工单、缺 lot 或 OA/WO 查询失败的行跳过。"""
+    if not _hold_oa_exists(cursor, oa_id):
+        return False, '暂不支持此OA单号', None, None, None
+    return _assemble_report_holds(
+        cursor, _query_holds_by_oa(cursor, oa_id), extras, f'OA {oa_id}',
+    )
+
+
+def _ncmr_wafer_id(row):
+    if not isinstance(row, (list, tuple)) or len(row) <= 8 or row[8] in (None, ''):
+        return ''
+    return str(row[8]).strip()
+
+
+def _failed_report_wafers(pairs, lots_failed, skipped):
+    """没报上去的片号。跳过的行和 NCMR 失败的 lot 都算。"""
+    failed_lots = {str(item.get('lot') or '') for item in (lots_failed or [])}
+    wafers = []
+    seen = set()
+
+    def add(wafer):
+        wafer = str(wafer or '').strip()
+        if not wafer or wafer in seen:
+            return
+        seen.add(wafer)
+        wafers.append(wafer)
+
+    for item in skipped or []:
+        add(item.get('wafer_id'))
+    if not failed_lots:
+        return wafers
+    for row, _rid in pairs or []:
+        try:
+            key, _cells = align_ncmr_row_lot(row)
+        except ValueError:
+            add(_ncmr_wafer_id(row))
+            continue
+        if (key or '') in failed_lots:
+            add(_ncmr_wafer_id(row))
+    return wafers
+
+
+def _oa_report_message(failed_wafers):
+    if failed_wafers:
+        return '、'.join(failed_wafers)
+    return '全部上报成功'
+
+
+def _oa_report_data(oa_id, posted=None, skipped=None):
+    data = {
+        'oa_id': oa_id,
+        'count': 0,
+        'lots_ok': [],
+        'lots_failed': [],
+        'reported_ids': [],
+        'circulation_marked': 0,
+        'skipped': skipped or [],
+    }
+    if posted:
+        data.update(posted)
+        data['oa_id'] = oa_id
+        data['skipped'] = skipped or []
+    return data
+
+
+def report_by_oa(oa_id, owner_eng_id=None, **extras):
+    """上报一个 OA 里的 ENG 预 Hold PQC。多个 lot 按 lot_id 拆开，逐个调用 NCMR。
+
+    路线须含 ENG，站点名须含 PQC，Hold 原因须含 FUTURE。其余记录不上报。
+    """
+    oa_id = (oa_id or '').strip()
+    if not oa_id:
+        return False, '请指定oa_id', None
+    try:
+        ok, msg, pairs, skipped, products = _with_cursor(
+            lambda cursor: _assemble_holds_by_oa(cursor, oa_id, extras),
+        )
+    except Exception as exc:
+        logger.error('OA %s 上报准备失败: %s', oa_id, exc, exc_info=True)
+        return False, f'上报准备失败: {exc}', None
+    if not ok:
+        return False, msg, None
+    if owner_eng_id is not None:
+        for product_id in sorted(products or []):
+            owned, owned_msg = _ensure_owned_product(product_id, owner_eng_id)
+            if not owned:
+                return False, owned_msg, None
+    if not pairs:
+        data = _oa_report_data(oa_id, skipped=skipped)
+        failed = _failed_report_wafers([], [], skipped)
+        if failed:
+            return False, _oa_report_message(failed), data
+        return False, '没有可上报的行', data
+    ok, _msg, data = _post_ncmr_by_lot(pairs)
+    if data is None:
+        return False, _msg, None
+    data = _oa_report_data(oa_id, posted=data, skipped=skipped)
+    failed = _failed_report_wafers(pairs, data.get('lots_failed'), skipped)
+    if failed or not ok:
+        return False, _oa_report_message(failed) if failed else '上报失败', data
+    return True, '全部上报成功', data
+
+
+def _clean_wafer_list_groups(groups):
+    """校验 parse_wafer_list 的结果：{lot_id: [片号, ...]}，片号去重。"""
+    if not isinstance(groups, dict):
+        return False, 'wafer list 解析结果无效', None
+    cleaned = []
+    seen_lots = set()
+    total = 0
+    for raw_lot, raw_wafers in groups.items():
+        lot_id = str(raw_lot or '').strip()
+        if (
+            not lot_id
+            or isinstance(raw_wafers, (str, bytes))
+            or not isinstance(raw_wafers, (list, tuple))
+        ):
+            return False, 'wafer list 解析结果无效', None
+        wafers = []
+        seen_wafers = set()
+        for raw in raw_wafers:
+            wafer_id = str(raw or '').strip()
+            if not wafer_id or wafer_id in seen_wafers:
+                continue
+            seen_wafers.add(wafer_id)
+            wafers.append(wafer_id)
+        if not wafers:
+            continue
+        if lot_id in seen_lots:
+            return False, 'wafer list 解析结果无效', None
+        seen_lots.add(lot_id)
+        total += len(wafers)
+        cleaned.append({'lot_id': lot_id, 'wafer_ids': wafers})
+    if total > LOOKUP_MAX_IDS:
+        return False, f'一次最多 {LOOKUP_MAX_IDS} 个', None
+    return True, 'ok', cleaned
+
+
+def _record_lot_id(request_lot_id, wafer_no):
+    """请求 lot 转成 FT_HOLD_RECORD.LOT_ID：lot 前缀加 '-' 和两位片号。
+
+    C208546.01 的片号 1 是 C208546-01；3BR188-02 的片号 3 是 3BR188-03。
+    """
+    prefix = normalize_lot_id(request_lot_id)
+    text = str(wafer_no or '').strip()
+    if text.isdigit():
+        text = str(int(text)).zfill(2)
+    if not prefix:
+        return text
+    return f'{prefix}-{text}'
+
+
+def _wafer_group_clauses(groups):
+    params = {}
+    clauses = []
+    seen = set()
+    for index, group in enumerate(groups):
+        for wafer_index, wafer_id in enumerate(group['wafer_ids']):
+            lot_id = _record_lot_id(group['lot_id'], wafer_id)
+            if lot_id in seen:
+                continue
+            seen.add(lot_id)
+            lot_key = f'lot_{index}_{wafer_index}'
+            params[lot_key] = lot_id
+            clauses.append(f'TRIM(r.LOT_ID) = :{lot_key}')
+    return clauses, params
+
+
+def _query_holds_by_wafer_groups(cursor, groups):
+    """按转换后的 LOT_ID 匹配 ENG 路线 hold。
+
+    不卡 PQC 站点和 FUTURE 原因。
+    WAFER_LIST_ALLOW_CLOSED_REPORTED 为 False 时，已关闭、已上报的不取。
+    """
+    record_table = _record_table()
+    clauses, params = _wafer_group_clauses(groups)
+    status_sql = ''
+    if not WAFER_LIST_ALLOW_CLOSED_REPORTED:
+        status_sql = 'AND NVL(r.STATUS, 0) NOT IN (:reported, :closed)'
+        params['reported'] = DISPOSE_NCMR_REPORTED
+        params['closed'] = DISPOSE_CLOSE
+    sql = f"""
+        SELECT
+            r.WAFER_ID,
+            r.PRODUCT_ID,
+            r.EQUIP_ID,
+            TO_CHAR(r.HOLD_DTTM, 'YYYY-MM-DD HH24:MI:SS') AS HOLD_DATETIME,
+            r.HOLD_REASON AS REASON,
+            CASE
+                WHEN UPPER(NVL(r.ROUTE_ID, '')) LIKE '%ENG%' THEN 'ENGINEERING'
+                WHEN UPPER(NVL(r.ROUTE_ID, '')) LIKE '%MP%' THEN 'PRODUCTION'
+            END AS ROUTE_TYPE,
+            r.LOT_ID,
+            r.ROUTE_ID,
+            r.ID,
+            r.STATION,
+            NULL AS NCMR_REPORTED_AT,
+            r.OA,
+            r.WO
+        FROM {record_table} r
+        WHERE ({' OR '.join(clauses)})
+          {status_sql}
+          AND UPPER(NVL(r.ROUTE_ID, '')) LIKE '%ENG%'
+        ORDER BY r.WAFER_ID, r.HOLD_DTTM, r.ID
+    """
+    cursor.execute(sql, params)
+    return cursor.fetchall()
+
+
+def _wafer_row_block_reasons(row):
+    """一条 lot+wafer 记录不能上报的原因。开关打开时不再把已关闭、已上报算进去。"""
+    reasons = []
+    try:
+        status = int(row[5] or 0)
+    except (TypeError, ValueError):
+        status = 0
+    if not WAFER_LIST_ALLOW_CLOSED_REPORTED:
+        if status == DISPOSE_CLOSE:
+            reasons.append('已关闭')
+        elif status == DISPOSE_NCMR_REPORTED:
+            reasons.append('已上报')
+    route_id = str(row[2] or '')
+    if 'ENG' not in route_id.upper():
+        reasons.append('路线不含 ENG')
+    return reasons
+
+
+def _explain_unreported_wafers(cursor, groups, skipped):
+    """没有可上报行时，按片号说明是没记录、状态不符，还是路线不符。"""
+    record_table = _record_table()
+    clauses, params = _wafer_group_clauses(groups)
+    cursor.execute(
+        f"""
+        SELECT
+            r.WAFER_ID,
+            r.LOT_ID,
+            r.ROUTE_ID,
+            r.STATION,
+            r.HOLD_REASON,
+            NVL(r.STATUS, 0),
+            r.ID
+        FROM {record_table} r
+        WHERE ({' OR '.join(clauses)})
+        """,
+        params,
+    )
+    latest = {}
+    for row in cursor.fetchall() or []:
+        key = str(row[1] or '').strip()
+        prev = latest.get(key)
+        if prev is None or int(row[6] or 0) >= int(prev[6] or 0):
+            latest[key] = row
+    skip_by_id = {}
+    for item in skipped or []:
+        skip_by_id[item.get('record_id')] = item.get('msg') or '不能上报'
+
+    buckets = {}
+    order = []
+    for group in groups:
+        lot_id = group['lot_id']
+        for wafer_id in group['wafer_ids']:
+            row = latest.get(_record_lot_id(lot_id, wafer_id))
+            if row is None:
+                reason = '未找到记录'
+            else:
+                blocks = _wafer_row_block_reasons(row)
+                if blocks:
+                    reason = '、'.join(blocks)
+                else:
+                    reason = skip_by_id.get(row[6]) or '不能上报'
+            label = (lot_id, reason)
+            if label not in buckets:
+                buckets[label] = []
+                order.append(label)
+            buckets[label].append(wafer_id)
+    parts = [
+        f'{lot_id} {reason}：{"、".join(wafers)}'
+        for lot_id, reason in order
+        for wafers in [buckets[(lot_id, reason)]]
+    ]
+    if not parts:
+        return '没有可上报的行'
+    return '没有可上报的行。' + '；'.join(parts)
+
+
+def _existing_record_lot_ids(cursor, groups):
+    """请求片号里，FT_HOLD_RECORD 已经有 LOT_ID 的那些。不看状态和路线。"""
+    clauses, params = _wafer_group_clauses(groups)
+    if not clauses:
+        return set()
+    cursor.execute(
+        f"""
+        SELECT DISTINCT TRIM(r.LOT_ID)
+        FROM {_record_table()} r
+        WHERE ({' OR '.join(clauses)})
+        """,
+        params,
+    )
+    return {
+        str(row[0] or '').strip()
+        for row in (cursor.fetchall() or [])
+        if str(row[0] or '').strip()
+    }
+
+
+def _missing_wafer_pairs(groups, pairs, existing_lot_ids):
+    """库里没有的片号仍随同 lot 上报。字段沿用该 lot 已可上报的行，只换片号，不写流转。"""
+    templates = {}
+    for row, _rid in pairs:
+        try:
+            key, cells = align_ncmr_row_lot(row)
+        except ValueError:
+            continue
+        if key and key not in templates:
+            templates[key] = cells
+    extras = []
+    for group in groups:
+        lot_key = normalize_lot_id(group['lot_id']) or str(group['lot_id']).strip()
+        template = templates.get(lot_key)
+        if template is None:
+            continue
+        for wafer_id in group['wafer_ids']:
+            record_lot = _record_lot_id(group['lot_id'], wafer_id)
+            if record_lot in existing_lot_ids:
+                continue
+            cloned = list(template)
+            cloned[8] = record_lot
+            if len(cloned) > 20:
+                cloned[20] = None
+            extras.append((cloned, None))
+    return extras
+
+
+def _assemble_holds_by_wafer_groups(cursor, groups, extras):
+    ok, msg, pairs, skipped, products = _assemble_report_holds(
+        cursor,
+        _query_holds_by_wafer_groups(cursor, groups),
+        extras,
+        'wafer list',
+        reportable=_wafer_list_reportable_hold,
+        reject_msg='不是 ENG 路线，不能上报',
+    )
+    if ok and pairs:
+        missing = _missing_wafer_pairs(
+            groups, pairs, _existing_record_lot_ids(cursor, groups),
+        )
+        if missing:
+            logger.info(
+                'wafer list 有 %s 个片号在 FT_HOLD_RECORD 中不存在，仍随同 lot 上报',
+                len(missing),
+            )
+            pairs = list(pairs) + missing
+    elif ok and not pairs:
+        msg = _explain_unreported_wafers(cursor, groups, skipped)
+    return ok, msg, pairs, skipped, products
+
+
+def _wafer_list_report_data(groups, posted=None, skipped=None):
+    data = {
+        'groups': groups,
+        'count': 0,
+        'lots_ok': [],
+        'lots_failed': [],
+        'reported_ids': [],
+        'circulation_marked': 0,
+        'skipped': skipped or [],
+    }
+    if posted:
+        data.update(posted)
+        data['groups'] = groups
+        data['skipped'] = skipped or []
+    return data
+
+
+def _accept_wafer_list_without_ncmr(pairs):
+    """不请求 NCMR、不写流转。可上报的 lot 直接算成功，返回结构和实际上报一致。"""
+    if not pairs:
+        return False, '没有可上报的行', None
+    lots_ok = []
+    seen = set()
+    try:
+        for row, _rid in pairs:
+            key, _cells = align_ncmr_row_lot(row)
+            label = key or ''
+            if not label:
+                return False, '缺少 lot，未上报', None
+            if label not in seen:
+                seen.add(label)
+                lots_ok.append(label)
+    except ValueError as exc:
+        return False, str(exc), None
+    data = {
+        'count': len(pairs),
+        'lots_ok': lots_ok,
+        'lots_failed': [],
+        'reported_ids': [],
+        'circulation_marked': 0,
+    }
+    return True, f'未请求 NCMR，校验通过 {len(pairs)} 条', data
+
+
+def report_by_wafer_list(groups, owner_eng_id=None, **extras):
+    """按已解析的 lot + wafer 上报 ENG 路线 hold。一个 lot 调一次 NCMR。
+
+    groups 是 parse_wafer_list 的返回值：{lot_id: [片号, ...]}。
+    只要求路线含 ENG，不卡 PQC 站点和 FUTURE 原因。
+    同 lot 已有可上报记录时，FT_HOLD_RECORD 里没有的片号也放进这一次 NCMR 请求。
+    WAFER_LIST_POST_NCMR 为 False 时不请求 NCMR，校验通过仍返回成功。
+    """
+    ok, msg, groups = _clean_wafer_list_groups(groups)
+    if not ok:
+        return False, msg, None
+    if not groups:
+        return False, '没有可上报的行。没有有效片号', _wafer_list_report_data([])
+    try:
+        ok, msg, pairs, skipped, products = _with_cursor(
+            lambda cursor: _assemble_holds_by_wafer_groups(cursor, groups, extras),
+        )
+    except Exception as exc:
+        logger.error('wafer list 上报准备失败: %s', exc, exc_info=True)
+        return False, f'上报准备失败: {exc}', None
+    if not ok:
+        return False, msg, None
+    if owner_eng_id is not None:
+        for product_id in sorted(products or []):
+            owned, owned_msg = _ensure_owned_product(product_id, owner_eng_id)
+            if not owned:
+                return False, owned_msg, None
+    if not pairs:
+        data = _wafer_list_report_data(groups, skipped=skipped)
+        return False, msg or '没有可上报的行', data
+    if WAFER_LIST_POST_NCMR:
+        ok, _msg, data = _post_ncmr_by_lot(pairs)
+    else:
+        logger.info('wafer list 联调：不请求 NCMR，%s 条校验通过', len(pairs))
+        ok, _msg, data = _accept_wafer_list_without_ncmr(pairs)
+    if data is None:
+        return False, _msg, None
+    data = _wafer_list_report_data(groups, posted=data, skipped=skipped)
+    failed = _failed_report_wafers(pairs, data.get('lots_failed'), skipped)
+    if failed or not ok:
+        return False, _oa_report_message(failed) if failed else '上报失败', data
+    return True, '全部上报成功', data

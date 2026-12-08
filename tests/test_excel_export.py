@@ -21,6 +21,7 @@ from app.utils.excel_export import (
     build_xlsx,
     cell,
     from_page_payload,
+    parse_wafer_list,
 )
 
 
@@ -161,6 +162,30 @@ class ParsePageExportTest(unittest.TestCase):
     def test_default_still_capped(self):
         _, page_size, _ = _parse_page(1, 5000)
         self.assertEqual(page_size, 200)
+
+
+class ParseWaferListTest(unittest.TestCase):
+    def test_dotted_lots_stay_separate_and_ranges_expand(self):
+        parsed = parse_wafer_list(
+            '3BR188.02(2,4,6-11) 3BR188.100(3,5,23) '
+            '3BR188.12(12-14,16-17,21-22,24-25) 3BR188.120(18-20)'
+        )
+        self.assertEqual(parsed, {
+            '3BR188.02': ['2', '4', '6', '7', '8', '9', '10', '11'],
+            '3BR188.100': ['3', '5', '23'],
+            '3BR188.12': ['12', '13', '14', '16', '17', '21', '22', '24', '25'],
+            '3BR188.120': ['18', '19', '20'],
+        })
+
+    def test_same_lot_merges_and_bad_range_rejected(self):
+        parsed = parse_wafer_list('3BR188.02(2,4) 3BR188.02(6-7,4)')
+        self.assertEqual(parsed, {'3BR188.02': ['2', '4', '6', '7']})
+        with self.assertRaises(ValueError):
+            parse_wafer_list('3BR188.02(8-6)')
+        with self.assertRaises(ValueError):
+            parse_wafer_list('3BR188.02')
+        with self.assertRaises(ValueError):
+            parse_wafer_list(12)
 
 
 if __name__ == '__main__':

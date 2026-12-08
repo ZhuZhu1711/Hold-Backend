@@ -26,7 +26,7 @@ from app.utils.auth_decorators import (
     ROLE_ENGINEER,
     ROLE_PRODUCTION,
 )
-from app.utils.excel_export import stamp_filename, xlsx_or_error
+from app.utils.excel_export import stamp_filename, xlsx_or_error, parse_wafer_list
 
 hold_report_bp = Blueprint('hold_report', __name__, url_prefix='/admin/hold')
 
@@ -640,6 +640,7 @@ def _hold_info_export_status(msg):
         return 403
     if any(k in msg for k in (
         '请指定', '不能早于', '无效', '没有可上报', '一次最多', '不能上报',
+        '暂不支持',
         '请重新预览', '不一致', '工单号',
     )):
         return 400
@@ -671,6 +672,52 @@ def api_eng_pqc_auto_report():
         'data': {'enabled': enabled},
     })
 
+
+
+@hold_report_bp.route('/api/hold_info_export/manual_report_by_wafer_list', methods=['POST'])
+@role_required(ROLE_ROOT, ROLE_ENGINEER)
+def api_hold_info_report_by_wafer_list():
+    """按 wafer list 上报 ENG 路线 hold。一个 lot 一次。
+
+    只要求路线含 ENG，不卡 PQC 站点和 FUTURE 原因。
+    WAFER_LIST_POST_NCMR 为 False 时不请求 NCMR，校验通过仍返回 200。
+    """
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or 'wafer_list' not in body:
+        return jsonify({'code': 400, 'msg': '请指定wafer_list', 'data': None}), 400
+    try:
+        groups = parse_wafer_list(body.get('wafer_list'))
+    except ValueError as e:
+        return jsonify({'code': 400, 'msg': str(e), 'data': None}), 400
+    except Exception as e:
+        return jsonify({'code': 500, 'msg': str(e), 'data': None}), 500
+        
+    success, msg, data = hold_info_export_ctrl.report_by_wafer_list(
+        groups, owner_eng_id=_export_owner_eng_id(),
+    )
+    if success:
+        return jsonify({'code': 200, 'msg': msg, 'data': data})
+    status = _hold_info_export_status(msg or '')
+    return jsonify({'code': status, 'msg': msg, 'data': data}), status
+
+
+@hold_report_bp.route('/api/hold_info_export/manual_report_by_oa', methods=['POST'])
+@role_required(ROLE_ROOT, ROLE_ENGINEER)
+def api_hold_info_report_by_oa():
+    """上报 OA 单内 ENG 预 Hold PQC。路线含 ENG、站点含 PQC、原因含 FUTURE 才上报，并按 lot_id 拆开。"""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not isinstance(body.get('oa_id'), str):
+        return jsonify({'code': 400, 'msg': '请指定oa_id', 'data': None}), 400
+    oa_id = body['oa_id'].strip()
+    if not oa_id:
+        return jsonify({'code': 400, 'msg': '请指定oa_id', 'data': None}), 400
+    success, msg, data = hold_info_export_ctrl.report_by_oa(
+        oa_id, owner_eng_id=_export_owner_eng_id(),
+    )
+    if success:
+        return jsonify({'code': 200, 'msg': msg, 'data': data})
+    status = _hold_info_export_status(msg or '')
+    return jsonify({'code': status, 'msg': msg, 'data': data}), status
 
 @hold_report_bp.route('/api/hold_info_export/auto_report/run', methods=['POST'])
 @root_required

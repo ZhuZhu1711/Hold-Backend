@@ -7,6 +7,7 @@
 
 返回形如「周星辰（A0004655）」。字段取 data.OA、data.applicant_id、data.SHOW_NAME。
 解析不到时记一条日志并留空，不中断导出。
+HTTP 503 是对端熔断：全部请求等待 1 分钟后重试一次，仍失败则不能上报。
 """
 from __future__ import annotations
 
@@ -14,6 +15,8 @@ import json
 import logging
 import os
 import re
+import threading
+import time
 import urllib.error
 import urllib.request
 from typing import NamedTuple
@@ -23,7 +26,73 @@ logger = logging.getLogger(__name__)
 DEFAULT_BASE = 'http://172.18.203.43:6969'
 DEFAULT_APP_KEY = 'huL5aYsLWGokiap1'
 REQUEST_TIMEOUT = 8
+OA_CIRCUIT_WAIT_SECONDS = 60
 ENGINEERING_CATEGORY = 'FT'
+
+_circuit_lock = threading.Lock()
+_circuit_until = 0.0
+_fail_fast_until = 0.0
+_CIRCUIT_FAIL = object()
+
+
+class OaCircuitOpen(RuntimeError):
+    """6969 返回 HTTP 503。调用方不能把这次查询当成空结果去上报。"""
+
+
+def _cache_value(value):
+    if value is _CIRCUIT_FAIL:
+        raise OaCircuitOpen('OA 接口熔断，暂不上报')
+    return value
+
+
+def _remember_circuit(cache, key):
+    """同一批里同一个 key 熔断失败后不再打 6969，也不能当成空结果上报。"""
+    if cache is not None:
+        cache[key] = _CIRCUIT_FAIL
+
+
+def reset_oa_circuit():
+    """测试用。清掉尚未结束的熔断等待。"""
+    global _circuit_until, _fail_fast_until
+    with _circuit_lock:
+        _circuit_until = 0.0
+        _fail_fast_until = 0.0
+
+
+def _circuit_fail_fast() -> bool:
+    with _circuit_lock:
+        return time.monotonic() < _fail_fast_until
+
+
+def _mark_fail_fast():
+    """这一轮已经等过 1 分钟。接下来 1 分钟内的 503 直接失败，不再逐条等待。"""
+    global _fail_fast_until
+    with _circuit_lock:
+        _fail_fast_until = time.monotonic() + OA_CIRCUIT_WAIT_SECONDS
+
+
+def _arm_circuit():
+    """从现在起 1 分钟内，后续请求都先等到这一刻。已在等待窗口内则不顺延。"""
+    global _circuit_until
+    with _circuit_lock:
+        until = time.monotonic() + OA_CIRCUIT_WAIT_SECONDS
+        if until > _circuit_until:
+            _circuit_until = until
+            logger.warning(
+                'OA 接口返回 503，熔断，全部请求等待 %s 秒后继续',
+                OA_CIRCUIT_WAIT_SECONDS,
+            )
+
+
+def _wait_circuit():
+    while True:
+        with _circuit_lock:
+            delay = _circuit_until - time.monotonic()
+        if delay <= 0:
+            return
+        logger.info('OA 接口熔断中，等待 %.0f 秒后继续', delay)
+        time.sleep(delay)
+
 
 _DOC_KEYS = (
     'oa', 'document_number', 'document_no', 'doc_no', 'order_no', 'order_number',
@@ -72,9 +141,12 @@ def lookup_ncmr_owner(product_id, cache=None) -> str:
     if not key:
         return ''
     if cache is not None and key in cache:
-        return cache[key]
+        return _cache_value(cache[key])
     try:
         value = _ncmr_owner(key)
+    except OaCircuitOpen:
+        _remember_circuit(cache, key)
+        raise
     except Exception as exc:
         logger.warning('NCMR 预处置人查询失败 product=%s: %s', key, exc)
         value = ''
@@ -180,9 +252,12 @@ def lookup_lot_oa(lot_id, cache=None) -> str:
     if not key:
         return ''
     if cache is not None and key in cache:
-        return cache[key]
+        return _cache_value(cache[key])
     try:
         value = _document_number(key)
+    except OaCircuitOpen:
+        _remember_circuit(cache, key)
+        raise
     except Exception as exc:
         logger.warning('OA单号查询失败 lot=%s: %s', key, exc)
         value = ''
@@ -195,14 +270,18 @@ def lookup_pre_handler(lot_id, cache=None, oa_cache=None) -> str:
     """同一 lot 在 cache 里只打一轮接口。失败或解析不到时返回空字符串。
 
     oa_cache 与 lookup_lot_oa 共用时，批次查询不会再打第二次。
+    HTTP 503 不留空：等 1 分钟重试一次，仍失败则抛出，调用方不能上报。
     """
     key = (lot_id or '').strip()
     if not key:
         return ''
     if cache is not None and key in cache:
-        return cache[key]
+        return _cache_value(cache[key])
     try:
         value = _resolve(key, oa_cache)
+    except OaCircuitOpen:
+        _remember_circuit(cache, key)
+        raise
     except Exception as exc:
         logger.warning('预处置人查询失败 lot=%s: %s', key, exc)
         value = ''
@@ -459,7 +538,9 @@ def _app_key() -> str:
     return (os.environ.get('HOLD_OA_APP_KEY') or DEFAULT_APP_KEY).strip()
 
 
-def _post(path: str, body: dict, base_url: str | None = None):
+def _post(path: str, body: dict, base_url: str | None = None, _circuit_retry: bool = True):
+    """熔断时先等到窗口结束再发。503 只自动重试一次，第二次仍失败则抛出。"""
+    _wait_circuit()
     url = (base_url or _base_url()).rstrip('/') + path
     data = json.dumps(body, ensure_ascii=False).encode('utf-8')
     request = urllib.request.Request(
@@ -476,6 +557,13 @@ def _post(path: str, body: dict, base_url: str | None = None):
             raw = response.read().decode('utf-8', errors='replace')
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode('utf-8', errors='replace')
+        if exc.code == 503:
+            if _circuit_retry and not _circuit_fail_fast():
+                _arm_circuit()
+                _wait_circuit()
+                return _post(path, body, base_url=base_url, _circuit_retry=False)
+            _mark_fail_fast()
+            raise OaCircuitOpen(f'{path} HTTP 503，熔断，暂不上报') from exc
         raise RuntimeError(f'{path} HTTP {exc.code}: {_brief(detail)}') from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f'{path} 连接失败: {exc.reason}') from exc

@@ -9,7 +9,7 @@ from datetime import datetime
 from unittest.mock import MagicMock, Mock, patch
 
 from app.controllers.dispose_ctrl import DISPOSE_NCMR_REPORTED, dispose_record
-from app.utils.pre_handler_lookup import LotOrder
+from app.utils.pre_handler_lookup import LotOrder, OaCircuitOpen
 from app.controllers.hold_info_export_ctrl import (
     LOOKUP_MAX_IDS,
     NCMR_TIMEOUT,
@@ -21,6 +21,7 @@ from app.controllers.hold_info_export_ctrl import (
     _prepare_export_holds,
     _build_ncmr_groups,
     _process_hold,
+    _reportable_record_id,
     build_ncmr_import_body,
     export_hold_info_xlsx,
     ncmr_row_from_hold_record,
@@ -793,6 +794,26 @@ class NcmrSheetTest(unittest.TestCase):
         self.assertEqual(preview['ORDER_ERROR'], '连接失败')
         self.assertEqual(preview['WO'], '')
         self.assertEqual(lot_order.call_count, 1)
+
+    @patch('app.controllers.hold_info_export_ctrl.lookup_ncmr_owner', return_value='')
+    @patch(
+        'app.controllers.hold_info_export_ctrl.lookup_lot_order',
+        return_value=LotOrder(True, 'ET.1', 'WO-1'),
+    )
+    @patch(
+        'app.controllers.hold_info_export_ctrl.lookup_pre_handler',
+        side_effect=OaCircuitOpen('OA 接口熔断，暂不上报'),
+    )
+    @patch('app.controllers.hold_info_export_ctrl._query_hold_wafers_by_lot', return_value=set())
+    @patch('app.controllers.hold_info_export_ctrl._query_test_program', return_value='')
+    def test_circuit_open_blocks_report(self, _program, _wafers, _handler, _order, _owner):
+        hold = _hold('C1-09', 'C1', '2026-01-03 00:00:00', 3, route='ENGINEERING')
+        _row, preview = _process_hold(
+            Mock(), hold, {'merge': {}, 'hold_wafers': {}, 'test_program': {}}, {},
+        )
+        self.assertIn('熔断', preview['ORDER_ERROR'])
+        self.assertEqual(preview['WO'], 'WO-1')
+        self.assertIsNone(_reportable_record_id(preview))
 
     def test_groups_eng_by_oa_and_mp_by_wo(self):
         eng_groups, other_groups, mp_groups, missing, failed = _build_ncmr_groups([
@@ -1807,6 +1828,18 @@ class EngFutureNcmrTest(unittest.TestCase):
         self.assertIn('连接失败', msg)
         mark.assert_not_called()
 
+    @patch('app.utils.ncmr_import.post_ncmr_import')
+    @patch(
+        'app.utils.ncmr_import.lookup_pre_handler',
+        side_effect=OaCircuitOpen('/api/v1/jdy/query HTTP 503，熔断，暂不上报'),
+    )
+    @patch('app.utils.ncmr_import.lookup_lot_oa', return_value='ET.202611060')
+    def test_circuit_open_does_not_post(self, _oa, _handler, post):
+        ok, msg = report_eng_future_to_ncmr(8, _eng_future_record())
+        self.assertFalse(ok)
+        self.assertIn('熔断', msg)
+        post.assert_not_called()
+
 
 class NcmrReportedStatusTest(unittest.TestCase):
     def _connect(self, cursor):
@@ -1984,6 +2017,551 @@ class EngPqcAutoReportRouteTest(unittest.TestCase):
             json={'enabled': 'false'},
         )
         self.assertEqual(resp.status_code, 400)
+
+
+def _oa_hold(record_id, lot_id, wafer_id, route_id='FT-ENG', station='FPQC', reason='FUTURE HOLD'):
+    return (
+        wafer_id, 'P1', 'EQ', '2026-11-06 10:00:10', reason,
+        'ENGINEERING', lot_id, route_id, record_id, station,
+        '', 'ET.1', 'WO1',
+    )
+
+
+class ReportByOaTest(unittest.TestCase):
+    def test_blank_oa_does_not_query(self):
+        from app.controllers.hold_info_export_ctrl import report_by_oa
+
+        with patch('app.controllers.hold_info_export_ctrl._connect') as connect:
+            ok, msg, data = report_by_oa('  ')
+        self.assertFalse(ok)
+        self.assertIn('oa_id', msg)
+        self.assertIsNone(data)
+        connect.assert_not_called()
+
+    @patch('app.controllers.hold_info_export_ctrl._record_table', return_value='FT_HOLD_RECORD')
+    def test_query_is_unclosed_unreported_oa(self, _table):
+        from app.controllers.hold_info_export_ctrl import _query_holds_by_oa
+
+        cursor = Mock()
+        cursor.fetchall.return_value = []
+        _query_holds_by_oa(cursor, 'ET.1')
+        sql, params = cursor.execute.call_args.args
+        self.assertIn('TRIM(r.OA) = :oa_id', sql)
+        self.assertIn('NOT IN (:reported, :closed)', sql)
+        self.assertIn("LIKE '%ENG%'", sql)
+        self.assertIn("LIKE '%PQC%'", sql)
+        self.assertIn("LIKE '%FUTURE%'", sql)
+        self.assertEqual(params['oa_id'], 'ET.1')
+        self.assertEqual(params['reported'], DISPOSE_NCMR_REPORTED)
+
+    @patch('app.controllers.hold_info_export_ctrl._record_table', return_value='FT_HOLD_RECORD')
+    @patch('app.controllers.hold_info_export_ctrl._connect')
+    def test_unknown_oa_is_unsupported(self, connect, _table):
+        from app.controllers.hold_info_export_ctrl import report_by_oa
+
+        cursor = MagicMock()
+        cursor.fetchone.return_value = None
+        connect.return_value.cursor.return_value = cursor
+        ok, msg, data = report_by_oa('ET.OLD')
+        self.assertFalse(ok)
+        self.assertEqual(msg, '暂不支持此OA单号')
+        self.assertIsNone(data)
+        sql = cursor.execute.call_args.args[0]
+        self.assertIn('TRIM(r.OA) = :oa_id', sql)
+        self.assertNotIn('HOLD_REASON', sql)
+        self.assertEqual(cursor.execute.call_count, 1)
+
+    @patch('app.controllers.hold_info_export_ctrl.mark_hold_record_ncmr_reported', return_value=True)
+    @patch('app.controllers.hold_info_export_ctrl.post_ncmr_import', return_value=(True, 'ok', {'count': 1}))
+    @patch('app.controllers.hold_info_export_ctrl._process_hold')
+    @patch('app.controllers.hold_info_export_ctrl._query_holds_by_oa')
+    @patch('app.controllers.hold_info_export_ctrl._connect')
+    def test_posts_each_lot_and_skips_missing_wo(
+        self, connect, query, process, post, mark,
+    ):
+        from app.controllers.hold_info_export_ctrl import report_by_oa
+
+        connect.return_value = MagicMock()
+        query.return_value = [
+            _oa_hold(1, 'LOT1-01', 'LOT1-01'),
+            _oa_hold(2, 'LOT2-01', 'LOT2-01'),
+            _oa_hold(3, 'LOT3-01', 'LOT3-01'),
+        ]
+
+        def _process(_cursor, hold, _caches, _extras, hold_time=None):
+            rid = hold[8]
+            row = _sample_ncmr_row()
+            row[7] = f'LOT{rid}'
+            if rid == 3:
+                return row, {
+                    'RECORD_ID': 3, 'WO': '', 'LOT_KEY': 'LOT3',
+                    'WAFER_ID': 'LOT3-01', 'PRODUCT_ID': 'P1', 'ORDER_ERROR': '',
+                }
+            return row, {
+                'RECORD_ID': rid, 'WO': 'W1', 'LOT_KEY': f'LOT{rid}',
+                'WAFER_ID': hold[0], 'PRODUCT_ID': 'P1', 'ORDER_ERROR': '',
+            }
+
+        process.side_effect = _process
+        ok, msg, data = report_by_oa('ET.1')
+        self.assertFalse(ok)
+        self.assertEqual(msg, 'LOT3-01')
+        self.assertEqual(post.call_count, 2)
+        posted_lots = [call.args[0][0][7] for call in post.call_args_list]
+        self.assertEqual(posted_lots, ['LOT1', 'LOT2'])
+        self.assertEqual(data['oa_id'], 'ET.1')
+        self.assertEqual(data['lots_ok'], ['LOT1', 'LOT2'])
+        self.assertEqual(data['reported_ids'], [1, 2])
+        self.assertEqual(len(data['skipped']), 1)
+        self.assertEqual(data['skipped'][0]['record_id'], 3)
+        self.assertEqual(mark.call_count, 2)
+
+    @patch('app.controllers.hold_info_export_ctrl._ensure_owned_product', return_value=(False, '不属于您负责的型号'))
+    @patch('app.controllers.hold_info_export_ctrl.post_ncmr_import')
+    @patch('app.controllers.hold_info_export_ctrl._process_hold')
+    @patch('app.controllers.hold_info_export_ctrl._query_holds_by_oa')
+    @patch('app.controllers.hold_info_export_ctrl._connect')
+    def test_engineer_does_not_post_unowned_product(
+        self, connect, query, process, post, _owned,
+    ):
+        from app.controllers.hold_info_export_ctrl import report_by_oa
+
+        connect.return_value = MagicMock()
+        query.return_value = [_oa_hold(1, 'LOT1-01', 'LOT1-01')]
+        process.return_value = (_sample_ncmr_row(), {
+            'RECORD_ID': 1, 'WO': 'W1', 'LOT_KEY': 'LOT1',
+            'WAFER_ID': 'LOT1-01', 'PRODUCT_ID': 'P1', 'ORDER_ERROR': '',
+        })
+        ok, msg, data = report_by_oa('ET.1', owner_eng_id=9)
+        self.assertFalse(ok)
+        self.assertIn('不属于', msg)
+        self.assertIsNone(data)
+        post.assert_not_called()
+
+    @patch('app.controllers.hold_info_export_ctrl.post_ncmr_import', return_value=(True, 'ok', {'count': 1}))
+    @patch('app.controllers.hold_info_export_ctrl.mark_hold_record_ncmr_reported', return_value=True)
+    @patch('app.controllers.hold_info_export_ctrl._process_hold')
+    @patch('app.controllers.hold_info_export_ctrl._query_holds_by_oa')
+    @patch('app.controllers.hold_info_export_ctrl._connect')
+    def test_rejects_rows_outside_eng_pqc_future(
+        self, connect, query, process, _mark, post,
+    ):
+        from app.controllers.hold_info_export_ctrl import report_by_oa
+
+        connect.return_value = MagicMock()
+        query.return_value = [
+            _oa_hold(1, 'LOT1-01', 'LOT1-01', route_id='FT-MP', station='PQC'),
+            _oa_hold(2, 'LOT2-01', 'LOT2-01', station='FT1'),
+            _oa_hold(3, 'LOT3-01', 'LOT3-01', reason='normal hold'),
+            _oa_hold(4, 'LOT4-01', 'LOT4-01', station='fpqc', reason='future hold'),
+        ]
+        row = _sample_ncmr_row()
+        row[7] = 'LOT4'
+        process.return_value = (row, {
+            'RECORD_ID': 4, 'WO': 'W1', 'LOT_KEY': 'LOT4',
+            'WAFER_ID': 'LOT4-01', 'PRODUCT_ID': 'P1', 'ORDER_ERROR': '',
+        })
+        ok, msg, data = report_by_oa('ET.1')
+        self.assertFalse(ok)
+        self.assertEqual(msg, 'LOT1-01、LOT2-01、LOT3-01')
+        self.assertNotIn('LOT4-01', msg)
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(data['reported_ids'], [4])
+        self.assertEqual(
+            [item['record_id'] for item in data['skipped']],
+            [1, 2, 3],
+        )
+        self.assertTrue(all('不能上报' in item['msg'] for item in data['skipped']))
+        process.assert_called_once()
+
+    @patch('app.controllers.hold_info_export_ctrl.mark_hold_record_ncmr_reported', return_value=True)
+    @patch('app.controllers.hold_info_export_ctrl._process_hold')
+    @patch('app.controllers.hold_info_export_ctrl._query_holds_by_oa')
+    @patch('app.controllers.hold_info_export_ctrl._connect')
+    def test_message_is_failed_wafers_or_all_success(
+        self, connect, query, process, _mark,
+    ):
+        from app.controllers.hold_info_export_ctrl import report_by_oa
+
+        connect.return_value = MagicMock()
+        query.return_value = [
+            _oa_hold(1, 'LOT1-01', 'LOT1-01'),
+            _oa_hold(2, 'LOT2-01', 'LOT2-01'),
+        ]
+
+        def _process(_cursor, hold, _caches, _extras, hold_time=None):
+            row = _sample_ncmr_row()
+            row[7] = 'LOT1' if hold[8] == 1 else 'LOT2'
+            row[8] = hold[0]
+            return row, {
+                'RECORD_ID': hold[8], 'WO': 'W1', 'LOT_KEY': row[7],
+                'WAFER_ID': hold[0], 'PRODUCT_ID': 'P1', 'ORDER_ERROR': '',
+            }
+
+        process.side_effect = _process
+
+        def _post(rows):
+            if rows[0][7] == 'LOT2':
+                return False, '同组合单字段不一致', None
+            return True, 'ok', {'count': 1}
+
+        with patch(
+            'app.controllers.hold_info_export_ctrl.post_ncmr_import',
+            side_effect=_post,
+        ):
+            ok, msg, data = report_by_oa('ET.1')
+        self.assertFalse(ok)
+        self.assertEqual(msg, 'LOT2-01')
+        self.assertEqual(data['lots_ok'], ['LOT1'])
+        self.assertEqual(data['reported_ids'], [1])
+
+        with patch(
+            'app.controllers.hold_info_export_ctrl.post_ncmr_import',
+            return_value=(True, 'ok', {'count': 1}),
+        ):
+            ok, msg, _data = report_by_oa('ET.1')
+        self.assertTrue(ok)
+        self.assertEqual(msg, '全部上报成功')
+
+
+class ReportByOaRouteTest(unittest.TestCase):
+    _client = EngPqcAutoReportRouteTest._client
+
+    def test_blank_and_non_string_oa_rejected(self):
+        from app.utils.auth_decorators import ROLE_ROOT
+
+        client = self._client(ROLE_ROOT)
+        blank = client.post(
+            '/admin/hold/api/hold_info_export/manual_report_by_oa',
+            json={'oa_id': '  '},
+        )
+        self.assertEqual(blank.status_code, 400)
+        number = client.post(
+            '/admin/hold/api/hold_info_export/manual_report_by_oa',
+            json={'oa_id': 12},
+        )
+        self.assertEqual(number.status_code, 400)
+
+    def test_root_posts_and_production_forbidden(self):
+        from app.utils.auth_decorators import ROLE_PRODUCTION, ROLE_ROOT
+
+        with patch(
+            'app.controllers.hold_info_export_ctrl.report_by_oa',
+            return_value=(True, 'OA ET.1：已上报 1 条', {'oa_id': 'ET.1', 'count': 1}),
+        ) as report:
+            resp = self._client(ROLE_ROOT).post(
+                '/admin/hold/api/hold_info_export/manual_report_by_oa',
+                json={'oa_id': ' ET.1 '},
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()['data']['count'], 1)
+        report.assert_called_once_with('ET.1', owner_eng_id=None)
+        denied = self._client(ROLE_PRODUCTION).post(
+            '/admin/hold/api/hold_info_export/manual_report_by_oa',
+            json={'oa_id': 'ET.1'},
+        )
+        self.assertEqual(denied.status_code, 403)
+
+
+class ReportByWaferListTest(unittest.TestCase):
+    def test_invalid_groups_do_not_query(self):
+        from app.controllers.hold_info_export_ctrl import report_by_wafer_list
+
+        with patch('app.controllers.hold_info_export_ctrl._connect') as connect:
+            ok, msg, data = report_by_wafer_list({'LOT1': 'LOT1-01'})
+        self.assertFalse(ok)
+        self.assertEqual(msg, 'wafer list 解析结果无效')
+        self.assertIsNone(data)
+        connect.assert_not_called()
+
+    @patch('app.controllers.hold_info_export_ctrl.WAFER_LIST_ALLOW_CLOSED_REPORTED', False)
+    @patch('app.controllers.hold_info_export_ctrl._record_table', return_value='FT_HOLD_RECORD')
+    def test_query_matches_each_lot_and_its_wafers(self, _table):
+        from app.controllers.hold_info_export_ctrl import _query_holds_by_wafer_groups
+
+        cursor = Mock()
+        cursor.fetchall.return_value = []
+        _query_holds_by_wafer_groups(cursor, [
+            {'lot_id': 'C208546.01', 'wafer_ids': ['1', '11']},
+            {'lot_id': '3BR188-02', 'wafer_ids': ['3']},
+        ])
+        sql, params = cursor.execute.call_args.args
+        self.assertIn('TRIM(r.LOT_ID) = :lot_0_0', sql)
+        self.assertIn('TRIM(r.LOT_ID) = :lot_0_1', sql)
+        self.assertIn('TRIM(r.LOT_ID) = :lot_1_0', sql)
+        where_sql = sql.split('WHERE', 1)[1].split('ORDER BY', 1)[0]
+        self.assertNotIn('WAFER_ID', where_sql)
+        self.assertIn('NOT IN (:reported, :closed)', sql)
+        self.assertIn("LIKE '%ENG%'", sql)
+        self.assertNotIn("LIKE '%PQC%'", sql)
+        self.assertNotIn("LIKE '%FUTURE%'", sql)
+        self.assertEqual(params['lot_0_0'], 'C208546-01')
+        self.assertEqual(params['lot_0_1'], 'C208546-11')
+        self.assertEqual(params['lot_1_0'], '3BR188-03')
+        self.assertNotIn('w_0_0', params)
+        self.assertEqual(params['reported'], DISPOSE_NCMR_REPORTED)
+
+    @patch('app.controllers.hold_info_export_ctrl.WAFER_LIST_ALLOW_CLOSED_REPORTED', True)
+    @patch('app.controllers.hold_info_export_ctrl._record_table', return_value='FT_HOLD_RECORD')
+    def test_switch_keeps_closed_and_reported(self, _table):
+        from app.controllers.hold_info_export_ctrl import _query_holds_by_wafer_groups
+
+        cursor = Mock()
+        cursor.fetchall.return_value = []
+        _query_holds_by_wafer_groups(cursor, [
+            {'lot_id': 'LOT1', 'wafer_ids': ['LOT1-01']},
+        ])
+        sql, params = cursor.execute.call_args.args
+        self.assertNotIn('NOT IN (:reported, :closed)', sql)
+        self.assertNotIn('reported', params)
+        self.assertIn("LIKE '%ENG%'", sql)
+        self.assertNotIn("LIKE '%PQC%'", sql)
+        self.assertNotIn("LIKE '%FUTURE%'", sql)
+
+    @patch('app.controllers.hold_info_export_ctrl.WAFER_LIST_ALLOW_CLOSED_REPORTED', False)
+    @patch('app.controllers.hold_info_export_ctrl._record_table', return_value='FT_HOLD_RECORD')
+    @patch('app.controllers.hold_info_export_ctrl._connect')
+    def test_empty_report_explains_each_wafer(self, connect, _table):
+        from app.controllers.hold_info_export_ctrl import report_by_wafer_list
+
+        cursor = MagicMock()
+        connect.return_value.cursor.return_value = cursor
+        cursor.fetchall.side_effect = [
+            [],
+            [('1', 'C208546-01', 'FT-ENG', 'PQC', 'FUTURE HOLD', 99, 8)],
+        ]
+        ok, msg, data = report_by_wafer_list({
+            'C208546.01': ['1', '2'],
+        })
+        self.assertFalse(ok)
+        self.assertIn('没有可上报的行', msg)
+        self.assertIn('C208546.01 已关闭：1', msg)
+        self.assertIn('C208546.01 未找到记录：2', msg)
+        self.assertEqual(data['count'], 0)
+        self.assertEqual(cursor.execute.call_count, 2)
+
+    def test_wafer_list_does_not_require_pqc_or_future(self):
+        from app.controllers.hold_info_export_ctrl import (
+            _wafer_list_reportable_hold,
+            _wafer_row_block_reasons,
+        )
+
+        hold = _oa_hold(
+            1, 'LOT1', 'LOT1-01',
+            route_id='FT-ENG', station='WOQC', reason='普通原因',
+        )
+        self.assertTrue(_wafer_list_reportable_hold(hold))
+        self.assertEqual(
+            _wafer_row_block_reasons(
+                ('LOT1-01', 'LOT1', 'FT-ENG', 'WOQC', '普通原因', 0, 1),
+            ),
+            [],
+        )
+        self.assertEqual(
+            _wafer_row_block_reasons(
+                ('LOT1-01', 'LOT1', 'FT-MP', 'WOQC', '普通原因', 0, 1),
+            ),
+            ['路线不含 ENG'],
+        )
+
+    @patch('app.controllers.hold_info_export_ctrl._missing_wafer_pairs', return_value=[])
+    @patch('app.controllers.hold_info_export_ctrl.WAFER_LIST_POST_NCMR', True)
+    @patch('app.controllers.hold_info_export_ctrl.mark_hold_record_ncmr_reported', return_value=True)
+    @patch('app.controllers.hold_info_export_ctrl._process_hold')
+    @patch('app.controllers.hold_info_export_ctrl._query_holds_by_wafer_groups')
+    @patch('app.controllers.hold_info_export_ctrl._connect')
+    def test_one_lot_is_one_report(self, connect, query, process, _mark, _missing):
+        from app.controllers.hold_info_export_ctrl import report_by_wafer_list
+
+        connect.return_value = MagicMock()
+        query.return_value = [
+            _oa_hold(1, 'LOT1', 'LOT1-01'),
+            _oa_hold(2, 'LOT2', 'LOT2-01'),
+        ]
+
+        def _process(_cursor, hold, _caches, _extras, hold_time=None):
+            row = _sample_ncmr_row()
+            row[7] = 'LOT1' if hold[8] == 1 else 'LOT2'
+            row[8] = hold[0]
+            return row, {
+                'RECORD_ID': hold[8], 'WO': 'W1', 'LOT_KEY': row[7],
+                'WAFER_ID': hold[0], 'PRODUCT_ID': 'P1', 'ORDER_ERROR': '',
+            }
+
+        process.side_effect = _process
+        with patch(
+            'app.controllers.hold_info_export_ctrl.post_ncmr_import',
+            return_value=(True, 'ok', {'count': 1}),
+        ) as post:
+            ok, msg, data = report_by_wafer_list({
+                'LOT1': ['LOT1-01'],
+                'LOT2': ['LOT2-01'],
+            })
+        self.assertTrue(ok)
+        self.assertEqual(msg, '全部上报成功')
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(data['lots_ok'], ['LOT1', 'LOT2'])
+        self.assertEqual(query.call_args.args[1], [
+            {'lot_id': 'LOT1', 'wafer_ids': ['LOT1-01']},
+            {'lot_id': 'LOT2', 'wafer_ids': ['LOT2-01']},
+        ])
+
+    @patch('app.controllers.hold_info_export_ctrl._missing_wafer_pairs', return_value=[])
+    @patch('app.controllers.hold_info_export_ctrl.WAFER_LIST_POST_NCMR', False)
+    @patch('app.controllers.hold_info_export_ctrl.mark_hold_record_ncmr_reported', return_value=True)
+    @patch('app.controllers.hold_info_export_ctrl.post_ncmr_import')
+    @patch('app.controllers.hold_info_export_ctrl._process_hold')
+    @patch('app.controllers.hold_info_export_ctrl._query_holds_by_wafer_groups')
+    @patch('app.controllers.hold_info_export_ctrl._connect')
+    def test_switch_off_skips_ncmr_and_succeeds(
+        self, connect, query, process, post, mark, _missing,
+    ):
+        from app.controllers.hold_info_export_ctrl import report_by_wafer_list
+
+        connect.return_value = MagicMock()
+        query.return_value = [_oa_hold(1, 'LOT1', 'LOT1-01')]
+
+        def _process(_cursor, hold, _caches, _extras, hold_time=None):
+            row = _sample_ncmr_row()
+            row[7] = 'LOT1'
+            row[8] = hold[0]
+            return row, {
+                'RECORD_ID': hold[8], 'WO': 'W1', 'LOT_KEY': 'LOT1',
+                'WAFER_ID': hold[0], 'PRODUCT_ID': 'P1', 'ORDER_ERROR': '',
+            }
+
+        process.side_effect = _process
+        ok, msg, data = report_by_wafer_list({'LOT1': ['LOT1-01']})
+        self.assertTrue(ok)
+        self.assertEqual(msg, '全部上报成功')
+        self.assertEqual(data['lots_ok'], ['LOT1'])
+        self.assertEqual(data['count'], 1)
+        self.assertEqual(data['circulation_marked'], 0)
+        self.assertEqual(data['reported_ids'], [])
+        post.assert_not_called()
+        mark.assert_not_called()
+
+    @patch('app.controllers.hold_info_export_ctrl._missing_wafer_pairs', return_value=[])
+    @patch('app.controllers.hold_info_export_ctrl.WAFER_LIST_POST_NCMR', False)
+    @patch('app.controllers.hold_info_export_ctrl.post_ncmr_import')
+    @patch('app.controllers.hold_info_export_ctrl._process_hold')
+    @patch('app.controllers.hold_info_export_ctrl._query_holds_by_wafer_groups')
+    @patch('app.controllers.hold_info_export_ctrl._connect')
+    def test_non_pqc_non_future_eng_can_report(
+        self, connect, query, process, post, _missing,
+    ):
+        from app.controllers.hold_info_export_ctrl import report_by_wafer_list
+
+        connect.return_value = MagicMock()
+        query.return_value = [
+            _oa_hold(
+                1, 'LOT1', 'LOT1-01',
+                route_id='FT-ENG', station='WOQC', reason='普通原因',
+            ),
+        ]
+
+        def _process(_cursor, hold, _caches, _extras, hold_time=None):
+            row = _sample_ncmr_row()
+            row[7] = 'LOT1'
+            row[8] = hold[0]
+            return row, {
+                'RECORD_ID': hold[8], 'WO': 'W1', 'LOT_KEY': 'LOT1',
+                'WAFER_ID': hold[0], 'PRODUCT_ID': 'P1', 'ORDER_ERROR': '',
+            }
+
+        process.side_effect = _process
+        ok, msg, data = report_by_wafer_list({'LOT1': ['LOT1-01']})
+        self.assertTrue(ok)
+        self.assertEqual(msg, '全部上报成功')
+        self.assertEqual(data['lots_ok'], ['LOT1'])
+        post.assert_not_called()
+
+    @patch('app.controllers.hold_info_export_ctrl.WAFER_LIST_POST_NCMR', True)
+    @patch('app.controllers.hold_info_export_ctrl.mark_hold_record_ncmr_reported', return_value=True)
+    @patch('app.controllers.hold_info_export_ctrl._process_hold')
+    @patch('app.controllers.hold_info_export_ctrl._query_holds_by_wafer_groups')
+    @patch('app.controllers.hold_info_export_ctrl._connect')
+    def test_missing_wafer_is_sent_with_the_lot(
+        self, connect, query, process, mark,
+    ):
+        from app.controllers.hold_info_export_ctrl import report_by_wafer_list
+
+        cursor = MagicMock()
+        cursor.fetchall.return_value = [('C208546-01',)]
+        connect.return_value.cursor.return_value = cursor
+        query.return_value = [_oa_hold(1, 'C208546-01', 'C208546-01')]
+
+        def _process(_cursor, hold, _caches, _extras, hold_time=None):
+            row = _sample_ncmr_row()
+            row[7] = 'C208546'
+            row[8] = hold[0]
+            return row, {
+                'RECORD_ID': hold[8], 'WO': 'W1', 'LOT_KEY': 'C208546',
+                'WAFER_ID': hold[0], 'PRODUCT_ID': 'P1', 'ORDER_ERROR': '',
+            }
+
+        process.side_effect = _process
+        with patch(
+            'app.controllers.hold_info_export_ctrl.post_ncmr_import',
+            return_value=(True, 'ok', {'count': 2}),
+        ) as post:
+            ok, msg, data = report_by_wafer_list({
+                'C208546.01': ['1', '2'],
+            })
+        self.assertTrue(ok)
+        self.assertEqual(msg, '全部上报成功')
+        self.assertEqual(post.call_count, 1)
+        posted = [row[8] for row in post.call_args.args[0]]
+        self.assertEqual(posted, ['C208546-01', 'C208546-02'])
+        self.assertEqual(data['count'], 2)
+        self.assertEqual(data['reported_ids'], [1])
+        mark.assert_called_once()
+        self.assertEqual(mark.call_args.args[0], 1)
+
+
+class ReportByWaferListRouteTest(unittest.TestCase):
+    _client = EngPqcAutoReportRouteTest._client
+
+    def test_missing_and_bad_wafer_list(self):
+        from app.utils.auth_decorators import ROLE_ROOT
+
+        client = self._client(ROLE_ROOT)
+        missing = client.post(
+            '/admin/hold/api/hold_info_export/manual_report_by_wafer_list',
+            json={},
+        )
+        self.assertEqual(missing.status_code, 400)
+        bad = client.post(
+            '/admin/hold/api/hold_info_export/manual_report_by_wafer_list',
+            json={'wafer_list': 'LOT1-01,LOT1-02'},
+        )
+        self.assertEqual(bad.status_code, 400)
+        self.assertIn('格式错误', bad.get_json()['msg'])
+
+    def test_parsed_groups_are_reported_once_per_lot(self):
+        from app.utils.auth_decorators import ROLE_PRODUCTION, ROLE_ROOT
+
+        groups = {'LOT1': ['LOT1-01']}
+        with patch(
+            'app.routes.hold_report_routes.parse_wafer_list',
+            return_value=groups,
+        ) as parse, patch(
+            'app.controllers.hold_info_export_ctrl.report_by_wafer_list',
+            return_value=(True, '全部上报成功', {'count': 1, 'lots_ok': ['LOT1']}),
+        ) as report:
+            resp = self._client(ROLE_ROOT).post(
+                '/admin/hold/api/hold_info_export/manual_report_by_wafer_list',
+                json={'wafer_list': ' LOT1-01 '},
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()['data']['lots_ok'], ['LOT1'])
+        parse.assert_called_once_with(' LOT1-01 ')
+        report.assert_called_once_with(groups, owner_eng_id=None)
+        denied = self._client(ROLE_PRODUCTION).post(
+            '/admin/hold/api/hold_info_export/manual_report_by_wafer_list',
+            json={'wafer_list': 'LOT1-01'},
+        )
+        self.assertEqual(denied.status_code, 403)
 
 
 if __name__ == '__main__':

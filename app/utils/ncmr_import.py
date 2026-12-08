@@ -16,7 +16,7 @@ from app.utils.database_util import (
     mark_hold_record_ncmr_reported,
     normalize_lot_id,
 )
-from app.utils.pre_handler_lookup import lookup_lot_oa, lookup_pre_handler
+from app.utils.pre_handler_lookup import OaCircuitOpen, lookup_lot_oa, lookup_pre_handler
 
 DEFAULTS = {
     'sub_customer': 'GALAXYCORE',
@@ -495,7 +495,7 @@ def report_eng_future_to_ncmr(record_id, record, record_table='FT_HOLD_RECORD'):
         return False, '记录无效'
     try:
         row = ncmr_row_from_hold_record(record)
-    except ValueError as exc:
+    except (ValueError, OaCircuitOpen) as exc:
         return False, str(exc)
     ok, msg, _data = post_ncmr_import([row])
     if not ok:
